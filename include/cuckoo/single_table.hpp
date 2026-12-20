@@ -1,4 +1,4 @@
-// One-table d-choice cuckoo hashing: exact failure counts (paper, Section 3).
+// One-table d-choice cuckoo hashing: exact failure counts (paper, Sections 3 and 5).
 #pragma once
 
 #include <algorithm>
@@ -28,8 +28,11 @@ inline Mint phi(const Factorials& fac, long long a, long long b, long long r) {
     return -(fac.binom(a - b - 1, r - b) * fac.binom(r - 1, b - 1));
 }
 
-inline void check_one_table_args(int n, int M, const OneTableModel& model) {
-    if (model.d < 1 || n < 1 || M <= n) throw std::invalid_argument("one table: need d >= 1 and 1 <= n < M");
+inline void check_one_table_args(int n, int M, const OneTableModel& model, int stash = 0) {
+    if (stash < 0 || stash >= n || n - stash >= M)
+        throw std::invalid_argument("one table: need 0 <= s < n < M + s");
+    if (model.d < 1 || (!model.replacement && model.d > M))
+        throw std::invalid_argument("one table: need d >= 1 and, without replacement, d <= M");
 }
 
 // ---------------------------------------------------------------------------
@@ -41,10 +44,11 @@ inline void check_one_table_args(int n, int M, const OneTableModel& model) {
 // z <= l < b can carry weight, so the loops run over O(n^2) states with
 // O(n^2) predecessors each: O(n^4) operations, O(M^2) cells.
 // ---------------------------------------------------------------------------
-inline Mint one_table_forward(int n, int M, OneTableModel model) {
-    check_one_table_args(n, M, model);
-    const int z = M - n;  // number of dummy items
-    Factorials fac(M);
+inline Mint one_table_forward(int n, int M, OneTableModel model, int stash = 0) {
+    check_one_table_args(n, M, model, stash);
+    // Stash slots are adjacent to every item. Only ordinary slots can be forbidden.
+    const int z = M - (n - stash);
+    Factorials fac(std::max(M, n));
 
     // hpow[b][u] = h(b)^u with h(b) = g(M - b), eq. (6)
     std::vector<std::vector<Mint>> hpow(M + 1, std::vector<Mint>(n + 1));
@@ -71,15 +75,16 @@ inline Mint one_table_forward(int n, int M, OneTableModel model) {
         }
     }
     Mint total;
-    for (int l = 0; l < M; ++l)
-        for (int b = 0; b <= M; ++b)
-            if (!F[l][b].is_zero()) total += F[l][b] * fac.binom(M - l - 1, M - b) * hpow[b][n - nu(l)];
+    for (int l = z; l < M; ++l)
+        for (int b = l + 1; b <= M; ++b)
+            if (!F[l][b].is_zero())
+                total += F[l][b] * fac.binom(M - l - 1 + stash, M - b + stash) * hpow[b][n - nu(l)];
     return total;
 }
 
 // ---------------------------------------------------------------------------
 // Algorithms 2 and 3 (Section 3.3): the suffix table.
-// V[p][v] is the total weight of all block sequences that start at a boundary
+// Without a stash, V[p][v] is the total weight of all block sequences that start at a boundary
 // with p remaining (real) items and v available slots, 0 <= v < p. In the
 // coordinates p = M - l, v = M - b, the multiplier (11) for l >= z reads
 //   tau = -C(v-w-1, v-q) C(p-q-1, p-v-1) C(v, w) C(p, q) g(v)^{p-q},
@@ -93,69 +98,87 @@ inline Mint one_table_forward(int n, int M, OneTableModel model) {
 //   V[p][v] = g(v)^p [C(p-1, v) - p!/(p-v-1)! sum_q [S[v][q] g(v)^{-q} / (q! (v-q)!)] / (p-q)].
 // nbad() adds the initial block of degree 0, which holds the dummy items:
 //   N_bad = sum_{q,w} C(M-w-1, M-q) C(M, w) C(n, q) Q^{n-q} V[q][w].
+//
+// With a stash of size s (Section 5), row p = M - l has p+s items remaining.
+// Divide its weights by C(p+s,s). Since C(p+s,q+s) C(q+s,s) = C(p+s,s) C(p,q),
+// both convolutions stay unchanged. The terminal term becomes
+//   C(p+s-1,v+s) g(v)^(p+s) / C(p+s,s).
+// In the initial block use t = n-s instead of n and multiply the sum by C(n,s).
+// The same scaling works for separate tables, with |v| in place of v.
 // ---------------------------------------------------------------------------
+namespace detail {
+inline Mint terminal_coefficient(const Factorials& fac, int p, int v, int stash) {
+    const Mint c = fac.binom(p + stash - 1, v + stash);
+    if (stash == 0) return c;
+    return c * fac.fact[p] * fac.fact[stash] * fac.inv_fact[p + stash];
+}
+}  // namespace detail
+
 struct OneTableSuffix {
     OneTableModel model;
     int nmax = 0;
-    std::vector<std::vector<Mint>> V;  // V[p][v], 0 <= v < p <= nmax
+    std::vector<std::vector<Mint>> V;  // V[p][v], 0 <= v < p <= nmax - stash
+    int stash = 0;
 
-    // Failing outcomes for n items (n <= nmax) in a table of M slots, O(n^2).
+    // Failing outcomes for n items (n <= nmax) in a table of M slots, O(t^2) after factorials.
     Mint nbad(int n, int M) const {
-        check_one_table_args(n, M, model);
+        check_one_table_args(n, M, model, stash);
         if (n > nmax) throw std::invalid_argument("n exceeds the suffix table");
-        Factorials fac(M);
+        const int t = n - stash;
+        Factorials fac(std::max(M, n));
         const Mint Q = model.g(M, fac);
-        std::vector<Mint> Qpow(n + 1);
-        Qpow[0] = Mint::one();
-        for (int i = 1; i <= n; ++i) Qpow[i] = Qpow[i - 1] * Q;
         Mint total;
-        for (int q = 1; q <= n; ++q) {
+        for (int q = 1; q <= t; ++q) {
             Mint inner;
             for (int w = 0; w < q; ++w)
                 if (!V[q][w].is_zero()) inner += fac.binom(M - w - 1, M - q) * fac.binom(M, w) * V[q][w];
-            total += fac.binom(n, q) * Qpow[n - q] * inner;
+            total = total * Q + fac.binom(t, q) * inner;
         }
-        return total;
+        return fac.binom(n, stash) * total;
     }
 };
 
 namespace detail {
-inline OneTableSuffix init_one_table_suffix(int nmax, OneTableModel model) {
-    if (model.d < 1 || nmax < 1) throw std::invalid_argument("suffix table: need d >= 1 and nmax >= 1");
+inline OneTableSuffix init_one_table_suffix(int nmax, OneTableModel model, int stash) {
+    if (model.d < 1 || stash < 0 || stash >= nmax)
+        throw std::invalid_argument("suffix table: need d >= 1 and 0 <= s < nmax");
     OneTableSuffix T;
     T.model = model;
     T.nmax = nmax;
-    T.V.assign(nmax + 1, {});
-    for (int p = 0; p <= nmax; ++p) T.V[p].assign(p, Mint());
+    T.stash = stash;
+    T.V.resize(nmax - stash + 1);
+    for (int p = 1; p <= nmax - stash; ++p) T.V[p].resize(p);
     return T;
 }
 }  // namespace detail
 
-// O(n^3) construction of the suffix table (shared inner sums, no convolution).
-inline OneTableSuffix build_one_table_suffix_cubic(int nmax, OneTableModel model) {
-    OneTableSuffix T = detail::init_one_table_suffix(nmax, model);
+// O(t^3) construction of the suffix table (shared inner sums, no convolution).
+inline OneTableSuffix build_one_table_suffix_cubic(int nmax, OneTableModel model, int stash = 0) {
+    OneTableSuffix T = detail::init_one_table_suffix(nmax, model, stash);
     Factorials fac(nmax);
-    std::vector<std::vector<Mint>> gpow(nmax + 1, std::vector<Mint>(nmax + 1));
-    for (int v = 0; v <= nmax; ++v) {
+    const int tmax = nmax - stash;
+    std::vector<std::vector<Mint>> gpow(tmax + 1, std::vector<Mint>(tmax + 1));
+    for (int v = 0; v <= tmax; ++v) {
         const Mint g = model.g(v, fac);
         gpow[v][0] = Mint::one();
-        for (int e = 1; e <= nmax; ++e) gpow[v][e] = gpow[v][e - 1] * g;
+        for (int e = 1; e <= tmax; ++e) gpow[v][e] = gpow[v][e - 1] * g;
     }
-    std::vector<std::vector<Mint>> S(nmax);  // S[v][q], 1 <= q <= v
-    for (int v = 0; v < nmax; ++v) S[v].assign(v + 1, Mint());
+    std::vector<std::vector<Mint>> S(tmax);  // S[v][q], 1 <= q <= v
+    for (int v = 0; v < tmax; ++v) S[v].assign(v + 1, Mint());
 
-    for (int v = 0; v < nmax; ++v) {
+    for (int v = 0; v < tmax; ++v) {
         // Stage 1 with q = v: row V[v][.] is complete, so S[v'][v] for all v' >= v.
         if (v >= 1)
-            for (int vp = v; vp < nmax; ++vp) {
+            for (int vp = v; vp < tmax; ++vp) {
                 Mint s;
                 for (int w = 0; w < v; ++w)
                     if (!T.V[v][w].is_zero()) s += fac.binom(vp - w - 1, vp - v) * fac.binom(vp, w) * T.V[v][w];
                 S[vp][v] = s;
             }
         // Stage 2: column v of V from S[v][1..v].
-        for (int p = v + 1; p <= nmax; ++p) {
-            Mint val = fac.binom(p - 1, v) * gpow[v][p];
+        const Mint gs = gpow[v][1].pow(stash);
+        for (int p = v + 1; p <= tmax; ++p) {
+            Mint val = detail::terminal_coefficient(fac, p, v, stash) * gs * gpow[v][p];
             for (int q = 1; q <= v; ++q)
                 if (!S[v][q].is_zero())
                     val -= fac.binom(p - q - 1, p - v - 1) * fac.binom(p, q) * gpow[v][p - q] * S[v][q];
@@ -166,33 +189,34 @@ inline OneTableSuffix build_one_table_suffix_cubic(int nmax, OneTableModel model
 }
 
 // Transform length for build_one_table_suffix_ntt. Both convolutions use the kernel 1/t only for
-// 1 <= t <= nmax - 1, and only "middle" entries are read: stage 1 convolves a[0..v-1] and reads
-// c[v..nmax-1], stage 2 convolves b[1..v] and reads c[v+1..nmax]. A product index s + t >= L wraps
-// to s + t - L <= v + nmax - 1 - L, which is below v for L >= nmax, so no entry that is read picks
-// up a wrapped term. The one entry at or past L is c[nmax] when L = nmax: it is read at index 0,
-// where only s + t = L (the true c[nmax]) lands, since s + t >= 1 in stage 1 and >= 2 in stage 2.
-// So L = next_pow2(nmax), half of next_pow2(nmax + 1) when nmax is a power of two.
-inline size_t one_table_ntt_length(int nmax) { return std::max<size_t>(2, Ntt::next_pow2(static_cast<size_t>(nmax))); }
+// 1 <= t <= tmax - 1, and only "middle" entries are read: stage 1 convolves a[0..v-1] and reads
+// c[v..tmax-1], stage 2 convolves b[1..v] and reads c[v+1..tmax]. A product index s + t >= L wraps
+// to s + t - L <= v + tmax - 1 - L, which is below v for L >= tmax, so no entry that is read picks
+// up a wrapped term. The one entry at or past L is c[tmax] when L = tmax: it is read at index 0,
+// where only s + t = L (the true c[tmax]) lands, since s + t >= 1 in stage 1 and >= 2 in stage 2.
+// So L = next_pow2(tmax), half of next_pow2(tmax + 1) when tmax is a power of two.
+inline size_t one_table_ntt_length(int tmax) { return std::max<size_t>(2, Ntt::next_pow2(static_cast<size_t>(tmax))); }
 
-// O(n^2 log n) construction of the suffix table with NTT convolutions.
-inline OneTableSuffix build_one_table_suffix_ntt(int nmax, OneTableModel model) {
-    OneTableSuffix T = detail::init_one_table_suffix(nmax, model);
+// O(t^2 log(t+1)) construction of the suffix table with NTT convolutions.
+inline OneTableSuffix build_one_table_suffix_ntt(int nmax, OneTableModel model, int stash = 0) {
+    OneTableSuffix T = detail::init_one_table_suffix(nmax, model, stash);
     Factorials fac(nmax);
+    const int tmax = nmax - stash;
     Ntt ntt;
-    const size_t L = one_table_ntt_length(nmax);
-    std::vector<Mint> ker(nmax);  // ker[t] = 1/t, t <= nmax - 1
-    for (int t = 1; t < nmax; ++t) ker[t] = Mint(t).inv();
+    const size_t L = one_table_ntt_length(tmax);
+    std::vector<Mint> ker(tmax);  // ker[t] = 1/t, t <= tmax - 1
+    for (int t = 1; t < tmax; ++t) ker[t] = Mint(t).inv();
     const Ntt::Kernel K = ntt.prepare(ker, L);
 
-    std::vector<Mint> gval(nmax + 1), ginv(nmax + 1);
-    for (int v = 0; v <= nmax; ++v) {
+    std::vector<Mint> gval(tmax + 1), ginv(tmax + 1);
+    for (int v = 0; v <= tmax; ++v) {
         gval[v] = model.g(v, fac);
         ginv[v] = gval[v].is_zero() ? Mint() : gval[v].inv();
     }
-    std::vector<std::vector<Mint>> S(nmax);  // S[v][q], 1 <= q <= v
-    for (int v = 0; v < nmax; ++v) S[v].assign(v + 1, Mint());
+    std::vector<std::vector<Mint>> S(tmax);  // S[v][q], 1 <= q <= v
+    for (int v = 0; v < tmax; ++v) S[v].assign(v + 1, Mint());
 
-    for (int v = 0; v < nmax; ++v) {
+    for (int v = 0; v < tmax; ++v) {
         if (v >= 1) {  // Stage 1 with q = v: one convolution gives S[v'][v] for all v' >= v.
             std::vector<Mint> a(v);
             bool any = false;
@@ -202,7 +226,7 @@ inline OneTableSuffix build_one_table_suffix_ntt(int nmax, OneTableModel model) 
             }
             if (any) {
                 const std::vector<Mint> c = ntt.convolve(K, a);
-                for (int vp = v; vp < nmax; ++vp) S[vp][v] = fac.fact[vp] * fac.inv_fact[vp - v] * c[vp];
+                for (int vp = v; vp < tmax; ++vp) S[vp][v] = fac.fact[vp] * fac.inv_fact[vp - v] * c[vp];
             }
         }
         // Stage 2: one convolution gives column v of V.
@@ -217,10 +241,11 @@ inline OneTableSuffix build_one_table_suffix_ntt(int nmax, OneTableModel model) 
         }
         std::vector<Mint> c;
         if (any) c = ntt.convolve(K, b);
+        const Mint gs = gval[v].pow(stash);
         Mint gp = gval[v].pow(v + 1);  // g(v)^p
-        for (int p = v + 1; p <= nmax; ++p) {
-            Mint val = fac.binom(p - 1, v);
-            if (any) val -= fac.fact[p] * fac.inv_fact[p - v - 1] * c[static_cast<size_t>(p) & (L - 1)];  // c[nmax] at 0 if L = nmax
+        for (int p = v + 1; p <= tmax; ++p) {
+            Mint val = detail::terminal_coefficient(fac, p, v, stash) * gs;
+            if (any) val -= fac.fact[p] * fac.inv_fact[p - v - 1] * c[static_cast<size_t>(p) & (L - 1)];  // c[tmax] at 0 if L = tmax
             T.V[p][v] = val * gp;
             gp *= gval[v];
         }

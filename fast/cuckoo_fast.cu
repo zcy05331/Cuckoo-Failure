@@ -1,4 +1,4 @@
-// Batch engine for the one-table suffix-table algorithm (paper Section 3.3, uniform d-subset
+// Batch engine for the one-table suffix-table algorithm (paper Sections 3.3 and 5, uniform d-subset
 // model) with 64-bit residues. One source, three builds:
 //
 //   nvcc  -O3 -std=c++17 cuckoo_fast.cu -o cuckoo_fast_gpu          CUDA: every loop is a kernel
@@ -7,21 +7,25 @@
 //
 // All builds use the same primes and print the same residues, so they check each other.
 //
-//   cuckoo_fast D QUERIES FIRST COUNT [--batch B] [--out FILE]
+//   cuckoo_fast D QUERIES FIRST COUNT [-s S] [--batch B] [--out FILE]
 //
 // QUERIES: lines "n M". Prime number i is the i-th largest prime p < 2^PB with 2^20 | p - 1
 // (PB = 50, or 62 when built with -DFP_RB=64). A query is evaluated for prime i only if
 // i < need(n, M), the number of primes whose product exceeds Q^n. Output lines:
-// "i p n M residue". With --out the file is appended to and primes already in it are skipped,
+// "i p n M residue" or, for a nonempty stash, "i p n M residue s". With --out the file
+// is appended to and primes already in it are skipped,
 // so an interrupted run (or another GPU) can continue it.
 //
 // Arithmetic: Montgomery form with R = 2^52 (default; operands < 2^50, the form AVX-512 IFMA
 // needs) or R = 2^64 (-DFP_RB=64; operands < 2^62, fewer primes, scalar and CUDA only).
 //
-// Layout per prime: V[p][w] (0 <= w < p <= nmax) and S[v][q] (1 <= q <= v < nmax) are packed
-// triangles, so a prime takes about nmax^2 words = 8 nmax^2 bytes. B primes are processed at
+// For fixed stash size s, t = n-s. Row p of V is the weight for p+s remaining items
+// divided by C(p+s,s), so both convolutions are unchanged (see single_table.hpp).
+// Layout per prime: V[p][w] (0 <= w < p <= tmax) and S[v][q] (1 <= q <= v < tmax) are packed
+// triangles, so a prime takes about tmax^2 words = 8 tmax^2 bytes. B primes are processed at
 // once; on the GPU this is what fills the device, since the loop over v is sequential.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -119,20 +123,22 @@ DEV u64 mpow(u64 base, u64 e, const Mod& m) {
 struct Ctx {
     Mod* mod;                // [B]
     u64 *fact, *ifact;       // [B][F1]
+    u64 *term_row, *term_col;  // [B][term_stride] factors of the scaled terminal term
+    size_t term_stride;
     u64 *tw, *twinv, *hat;   // [B][L]   tw[half + j] = w_{2 half}^j, twinv the inverses
     u64* buf;                // [B][L]   transform buffer
     u64 *V, *S;              // [B][T], [B][TS]
     u64 *glo, *ghi;          // [B][LO], [B][HI]   g^j and g^(i LO)
     u64 *gilo, *gihi;        // same for 1/g
     u64* inv;                // [B][F1]  1/t
-    u64 *qM, *qN;            // [J]      M and n of the active queries
+    u64 *qM, *qT;            // [J]      M and t of the active queries
     u64* qo;                 // [B][J][NA]
     size_t F1, L, T, TS, LO, HI, NA, J;
-    int nmax, h, d;
+    int tmax, h, d;
     int lg;  // log2 L: flat indices are (b << lg) | i, so kernels split them with shifts
     // Tile buffers: step v writes column v of S and of V, but S and V are read by rows. The
     // columns v0 .. v0 + TILE - 1 are kept column-major in SS and VS (entry of row r and column
-    // v0 + t at t NS + r, NS = nmax + 1) and moved into the rows by FlushTile, so the writes into
+    // v0 + t at t NS + r, NS = tmax + 1) and moved into the rows by FlushTile, so the writes into
     // S and V fill whole cache lines instead of one word per line.
     u64 *SS, *VS;  // [B][TILE][NS]
     size_t NS;
@@ -158,13 +164,13 @@ struct Stage1Pre {
         c.buf[b * c.L + i] = r;
     }
 };
-// Stage 1 output: S[v'][v] = v'! / (v'-v)! c[v'], v <= v' < nmax.
+// Stage 1 output: S[v'][v] = v'! / (v'-v)! c[v'], v <= v' < tmax.
 struct Stage1Post {
     Ctx c;
     int v;
     DEV void operator()(size_t idx) const {
         const size_t b = idx >> c.lg, i = idx & (c.L - 1), vp = v + i;
-        if (i >= (size_t)(c.nmax - v)) return;
+        if (i >= (size_t)(c.tmax - v)) return;
         const Mod m = c.mod[b];
         const u64 *f = c.fact + b * c.F1, *fi = c.ifact + b * c.F1;
         tile(c.SS, c, b, v)[vp] = mmul(mmul(f[vp], fi[vp - v], m), c.buf[b * c.L + vp], m);  // S[vp][v]
@@ -206,24 +212,26 @@ struct Stage2Pre {
         c.buf[b * c.L + i] = r;
     }
 };
-// Stage 2 output: V[p][v] = g^p [C(p-1, v) - p! / (p-v-1)! c[p]], v < p <= nmax. When L = nmax the
-// entry c[nmax] is read at index 0 (see transform_length).
+// Stage 2 output: V[p][v] = g^p [R[p-1] A[v] - p! c[p]] / (p-v-1)!, where
+// R[p-1] = p!/(p+s) and A[v] = s! g(v)^s/(v+s)!. For s = 0 these are just
+// fact[p-1] and ifact[v]. When L = tmax, c[tmax] is read at index 0.
 struct Stage2Post {
     Ctx c;
     int v;
     DEV void operator()(size_t idx) const {
         const size_t b = idx >> c.lg, i = idx & (c.L - 1), p = v + 1 + i;
-        if (i >= (size_t)(c.nmax - v)) return;
+        if (i >= (size_t)(c.tmax - v)) return;
         const Mod m = c.mod[b];
         const u64 *f = c.fact + b * c.F1, *fi = c.ifact + b * c.F1;
-        u64 t = msub(mmul(f[p - 1], fi[v], m), mmul(f[p], c.buf[b * c.L + (p & (c.L - 1))], m), m);
+        const u64 R = c.term_row[b * c.term_stride + p - 1], A = c.term_col[b * c.term_stride + v];
+        u64 t = msub(mmul(R, A, m), mmul(f[p], c.buf[b * c.L + (p & (c.L - 1))], m), m);
         t = mmul(t, fi[p - v - 1], m);
         const u64 gp = mmul(c.ghi[b * c.HI + (p >> c.h)], c.glo[b * c.LO + (p & (c.LO - 1))], m);
         tile(c.VS, c, b, v)[p] = mmul(t, gp, m);  // V[p][v]
     }
 };
-// Moves the tile columns v0 .. vlast into the rows of S (S[r][q], 1 <= q <= r < nmax) and V
-// (V[r][w], w < r <= nmax) and clears the tile. One index per (prime, row).
+// Moves the tile columns v0 .. vlast into the rows of S (S[r][q], 1 <= q <= r < tmax) and V
+// (V[r][w], w < r <= tmax) and clears the tile. One index per (prime, row).
 struct FlushTile {
     Ctx c;
     int vlast;
@@ -233,8 +241,8 @@ struct FlushTile {
         for (size_t t = 0; t < TILE; ++t) {
             const size_t q = (size_t)c.v0 + t;
             if (q <= (size_t)vlast) {
-                if (q <= r && r < (size_t)c.nmax) c.S[b * c.TS + offS(r) + q - 1] = ss[t * c.NS + r];
-                if (q < r && r <= (size_t)c.nmax) c.V[b * c.T + offV(r) + q] = vs[t * c.NS + r];
+                if (q <= r && r < (size_t)c.tmax) c.S[b * c.TS + offS(r) + q - 1] = ss[t * c.NS + r];
+                if (q < r && r <= (size_t)c.tmax) c.V[b * c.T + offV(r) + q] = vs[t * c.NS + r];
             }
             ss[t * c.NS + r] = 0;
             vs[t * c.NS + r] = 0;
@@ -303,7 +311,7 @@ struct NttInv {
         for (int k = 0; k < n; ++k) a[k * s] = x[k];
     }
 };
-// All queries in one pass over V. For a query (n, M) and a row q <= n the driver needs
+// All queries in one pass over V. For a query (n, M) and a row q <= n-s the driver needs
 //   out[q] = sum_{w<q} C(M-w-1, M-q) C(M, w) V[q][w] (M-q)! / M!
 //          = sum_{w<q} U[w] / (M - w),   U[w] = V[q][w] / (w! (q-w-1)!),
 // since (M-w-1)! / (w! (M-w)!) = 1 / (w! (M-w)). U does not depend on the query, so each row of V
@@ -312,7 +320,7 @@ struct QueryAll {
     Ctx c;
     DEV void operator()(size_t idx) const {
         const size_t j = idx % c.J, rest = idx / c.J, q = 1 + rest % c.NA, b = rest / c.NA;
-        if (q > c.qN[j]) return;
+        if (q > c.qT[j]) return;
         const Mod m = c.mod[b];
         const u64 *fi = c.ifact + b * c.F1, *inv = c.inv + b * c.F1, *row = c.V + b * c.T + offV(q);
         const size_t M = c.qM[j];
@@ -462,14 +470,14 @@ static size_t next_pow2(size_t n) {
     while (L < n) L <<= 1;
     return L;
 }
-// Transform length for a table up to nmax. Both convolutions use the kernel 1/t for 1 <= t <= nmax-1
-// only. Stage 1 multiplies a[0..v-1] and reads c[v..nmax-1]; stage 2 multiplies b[1..v] and reads
-// c[v+1..nmax]. A product index s + t >= L wraps to s + t - L <= v + nmax - 1 - L, which is below v
-// for L >= nmax, so no entry that is read picks up a wrapped term. The one entry at or past L is
-// c[nmax] when L = nmax: it is read at index 0, where only s + t = L (the true c[nmax]) lands,
-// since s + t >= 1 in stage 1 and s + t >= 2 in stage 2. Hence L = next_pow2(nmax), which is half
-// of next_pow2(nmax + 1) when nmax is a power of two.
-static size_t transform_length(size_t nmax) { return std::max<size_t>(16, next_pow2(nmax)); }
+// Transform length for a table up to tmax. Both convolutions use the kernel 1/t for 1 <= t <= tmax-1
+// only. Stage 1 multiplies a[0..v-1] and reads c[v..tmax-1]; stage 2 multiplies b[1..v] and reads
+// c[v+1..tmax]. A product index s + t >= L wraps to s + t - L <= v + tmax - 1 - L, which is below v
+// for L >= tmax, so no entry that is read picks up a wrapped term. The one entry at or past L is
+// c[tmax] when L = tmax: it is read at index 0, where only s + t = L (the true c[tmax]) lands,
+// since s + t >= 1 in stage 1 and s + t >= 2 in stage 2. Hence L = next_pow2(tmax), which is half
+// of next_pow2(tmax + 1) when tmax is a power of two.
+static size_t transform_length(size_t tmax) { return std::max<size_t>(16, next_pow2(tmax)); }
 
 static void ntt_forward(const Ctx& c, size_t B) {
 #if USE_IFMA
@@ -603,7 +611,7 @@ __global__ void k_query(Ctx c, int qmax) {
     const u64 *fi = c.ifact + b * c.F1, *inv = c.inv + b * c.F1, *row = c.V + b * c.T + offV(q);
     for (size_t j0 = 0; j0 < c.J; j0 += blockDim.x) {
         const size_t j = j0 + threadIdx.x;
-        const bool mine = j < c.J && q <= c.qN[j];
+        const bool mine = j < c.J && q <= c.qT[j];
         const size_t M = j < c.J ? c.qM[j] : 0;
         u64 acc = 0;
         for (size_t w0 = 0; w0 < q; w0 += 2048) {
@@ -652,23 +660,32 @@ struct Query {
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        std::fprintf(stderr, "usage: cuckoo_fast D QUERIES FIRST COUNT [--batch B] [--out FILE]\n");
+        std::fprintf(stderr, "usage: cuckoo_fast D QUERIES FIRST COUNT [-s S] [--batch B] [--out FILE]\n");
         return 2;
     }
     const int d = std::atoi(argv[1]);
     const long first = std::atol(argv[3]), count = std::atol(argv[4]);
+    int stash = 0;
     long batch = 0;
     const char* out_path = nullptr;
     for (int i = 5; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) batch = std::atol(argv[++i]);
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
-        else {
+        else if ((!std::strcmp(argv[i], "-s") || !std::strcmp(argv[i], "--stash")) && i + 1 < argc) {
+            const char* arg = argv[++i];
+            const char* end = arg + std::strlen(arg);
+            const auto r = std::from_chars(arg, end, stash);
+            if (r.ec != std::errc() || r.ptr != end || stash < 0) {
+                std::fprintf(stderr, "--stash must be a nonnegative integer\n");
+                return 2;
+            }
+        } else {
             std::fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
         }
     }
     std::vector<Query> qs;
-    int nmax = 0, Mmax = 0;
+    int tmax = 0, Mmax = 0;
     long maxneed = 0;
     {
         FILE* f = std::fopen(argv[2], "r");
@@ -678,19 +695,19 @@ int main(int argc, char** argv) {
         }
         int n, M;
         while (std::fscanf(f, "%d %d", &n, &M) == 2) {
-            if (n < 1 || M <= n || d < 1) {
-                std::fprintf(stderr, "bad query %d %d\n", n, M);
+            if (n <= stash || M <= n - stash || d < 1 || d > M) {
+                std::fprintf(stderr, "bad query %d %d: need 0 <= s < n < M + s and 1 <= d <= M\n", n, M);
                 return 2;
             }
             qs.push_back({n, M, need(n, M, d)});
-            nmax = std::max(nmax, n);
+            tmax = std::max(tmax, n - stash);
             Mmax = std::max(Mmax, M);
             maxneed = std::max(maxneed, qs.back().need);
         }
         std::fclose(f);
     }
-    if (qs.empty() || nmax < 8 || nmax + 1 > (1 << TWO_ADIC)) {
-        std::fprintf(stderr, "need queries with 8 <= max n < 2^%d\n", TWO_ADIC);
+    if (qs.empty() || tmax >= (1 << TWO_ADIC)) {
+        std::fprintf(stderr, "need queries with 1 <= max(n - s) < 2^%d\n", TWO_ADIC);
         return 2;
     }
 
@@ -703,8 +720,17 @@ int main(int argc, char** argv) {
             long i;
             unsigned long long p, r;
             int n, M;
-            while (std::fscanf(f, "%ld %llu %d %d %llu", &i, &p, &n, &M, &r) == 5)
+            char line[192];
+            while (std::fgets(line, sizeof line, f)) {
+                int saved_stash = 0;
+                const int fields = std::sscanf(line, "%ld %llu %d %d %llu %d", &i, &p, &n, &M, &r, &saved_stash);
+                if (fields < 5 || saved_stash != stash) {
+                    std::fprintf(stderr, "invalid residue or different stash size in %s\n", out_path);
+                    std::fclose(f);
+                    return 2;
+                }
                 if (i >= 0 && i < (long)cnt.size()) ++cnt[i];
+            }
             std::fclose(f);
             for (long i2 = first; i2 < first + count; ++i2) {
                 long want = 0;
@@ -732,14 +758,14 @@ int main(int argc, char** argv) {
     }
 
     // sizes for the largest table, then the batch size
-    const size_t Lmax = transform_length((size_t)nmax);
-    const size_t F1 = (size_t)std::max(nmax, Mmax) + 1;
-    const size_t Tmax = offV((size_t)nmax + 1), TSmax = offS((size_t)nmax);
+    const size_t Lmax = transform_length((size_t)tmax);
+    const size_t F1 = (size_t)std::max(tmax + stash, Mmax) + 1;
+    const size_t Tmax = offV((size_t)tmax + 1), TSmax = offS((size_t)tmax);
     int h = 0;
-    while ((1 << (2 * h)) < nmax + 1) ++h;  // LO ~ sqrt(nmax)
-    const size_t LO = (size_t)1 << h, HI = ((size_t)nmax >> h) + 1, NA = (size_t)nmax;
-    const size_t NS = (size_t)nmax + 1;
-    const size_t per_prime = 8 * (3 * F1 + 4 * Lmax + Tmax + TSmax + 2 * (LO + HI) + qs.size() * NA + 2 * TILE * NS) + sizeof(Mod);
+    while ((1 << (2 * h)) < tmax + 1) ++h;  // LO ~ sqrt(tmax)
+    const size_t LO = (size_t)1 << h, HI = ((size_t)tmax >> h) + 1, NA = (size_t)tmax;
+    const size_t NS = (size_t)tmax + 1;
+    const size_t per_prime = 8 * (3 * F1 + (stash ? 2 * NS : 0) + 4 * Lmax + Tmax + TSmax + 2 * (LO + HI) + qs.size() * NA + 2 * TILE * NS) + sizeof(Mod);
     if (batch <= 0) {
 #ifdef __CUDACC__
         batch = (long)((dev_free_bytes() - (dev_free_bytes() >> 4)) / per_prime);
@@ -753,13 +779,16 @@ int main(int argc, char** argv) {
         return 3;
     }
     const size_t B = (size_t)std::min<long>(batch, (long)todo.size());
-    std::fprintf(stderr, "[%s] R=2^%d, %d-bit primes, d=%d, nmax=%d, L=%zu, %.3f GB per prime, batch %zu, %zu primes to do\n",
-                 backend_name(), FP_RB, PRIME_BITS, d, nmax, Lmax, per_prime / 1073741824.0, B, todo.size());
+    std::fprintf(stderr, "[%s] R=2^%d, %d-bit primes, d=%d, tmax=%d, L=%zu, %.3f GB per prime, batch %zu, %zu primes to do\n",
+                 backend_name(), FP_RB, PRIME_BITS, d, tmax, Lmax, per_prime / 1073741824.0, B, todo.size());
 
     Ctx c;
     c.mod = (Mod*)dev_alloc(B * sizeof(Mod));
     c.fact = (u64*)dev_alloc(8 * B * F1);
     c.ifact = (u64*)dev_alloc(8 * B * F1);
+    c.term_stride = stash ? NS : F1;
+    c.term_row = stash ? (u64*)dev_alloc(8 * B * NS) : c.fact;
+    c.term_col = stash ? (u64*)dev_alloc(8 * B * NS) : c.ifact;
     c.tw = (u64*)dev_alloc(8 * B * Lmax);
     c.twinv = (u64*)dev_alloc(8 * B * Lmax);
     c.hat = (u64*)dev_alloc(8 * B * Lmax);
@@ -772,7 +801,7 @@ int main(int argc, char** argv) {
     c.gihi = (u64*)dev_alloc(8 * B * HI);
     c.inv = (u64*)dev_alloc(8 * B * F1);
     c.qM = (u64*)dev_alloc(8 * qs.size());
-    c.qN = (u64*)dev_alloc(8 * qs.size());
+    c.qT = (u64*)dev_alloc(8 * qs.size());
     c.qo = (u64*)dev_alloc(8 * B * qs.size() * NA);
     c.SS = (u64*)dev_alloc(8 * B * TILE * NS);
     c.VS = (u64*)dev_alloc(8 * B * TILE * NS);
@@ -780,18 +809,19 @@ int main(int argc, char** argv) {
     c.F1 = F1, c.T = Tmax, c.TS = TSmax, c.LO = LO, c.HI = HI, c.NA = NA, c.h = h, c.d = d;
 
     std::vector<Mod> hmod(B);
+    std::vector<u64> hrow(stash ? B * NS : 0), hcol(stash ? B * NS : 0);
     std::vector<u64> hfact(B * F1), hifact(B * F1), hinv(B * F1), htw, htwinv, hker, hq(B * qs.size() * NA);
     const auto t0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
 
     for (size_t at = 0; at < todo.size(); at += B) {
         const size_t nb = std::min(B, todo.size() - at);
-        // largest n that still needs any prime of this batch
+        // largest t that still needs any prime of this batch
         int nm = 0;
         for (const Query& q : qs)
-            if (todo[at] < q.need) nm = std::max(nm, q.n);
+            if (todo[at] < q.need) nm = std::max(nm, q.n - stash);
         const size_t L = transform_length((size_t)nm);
-        c.L = L, c.nmax = nm, c.lg = 0;
+        c.L = L, c.tmax = nm, c.lg = 0;
         while (((size_t)1 << c.lg) < L) ++c.lg;
         htw.assign(B * L, 0), htwinv.assign(B * L, 0), hker.assign(B * L, 0);
         for (size_t b = 0; b < B; ++b) {
@@ -826,11 +856,22 @@ int main(int argc, char** argv) {
                 for (size_t j = 1; j < half; ++j) t[j] = mmul(t[j - 1], wh, m), ti[j] = mmul(ti[j - 1], whi, m);
             }
             for (size_t t = 1; t < F1; ++t) hinv[b * F1 + t] = mmul(fi[t], f[t - 1], m);  // 1/t
-            for (int t = 1; t < nm; ++t) hker[b * L + t] = hinv[b * F1 + t];  // kernel 1/t, t <= nmax - 1
+            for (int t = 1; t < nm; ++t) hker[b * L + t] = hinv[b * F1 + t];  // kernel 1/t, t <= tmax - 1
+            if (stash) {
+                for (int k = 1; k <= nm; ++k) hrow[b * NS + k - 1] = mmul(f[k], hinv[b * F1 + k + stash], m);
+                for (int v = d; v < nm; ++v) {
+                    const u64 g = mmul(mmul(f[v], fi[d], m), fi[v - d], m);
+                    hcol[b * NS + v] = mmul(mmul(f[stash], fi[v + stash], m), mpow(g, stash, m), m);
+                }
+            }
         }
         to_dev(c.mod, hmod.data(), B * sizeof(Mod));
         to_dev(c.fact, hfact.data(), 8 * B * F1);
         to_dev(c.ifact, hifact.data(), 8 * B * F1);
+        if (stash) {
+            to_dev(c.term_row, hrow.data(), 8 * B * NS);
+            to_dev(c.term_col, hcol.data(), 8 * B * NS);
+        }
         to_dev(c.inv, hinv.data(), 8 * B * F1);
         to_dev(c.tw, htw.data(), 8 * B * L);
         to_dev(c.twinv, htwinv.data(), 8 * B * L);
@@ -858,15 +899,15 @@ int main(int argc, char** argv) {
 
         std::vector<std::string> lines(nb);
         std::vector<size_t> act;  // queries that the first prime of the batch still needs
-        std::vector<u64> hM, hN;
+        std::vector<u64> hM, hT;
         for (size_t j = 0; j < qs.size(); ++j)
-            if (todo[at] < qs[j].need) act.push_back(j), hM.push_back((u64)qs[j].M), hN.push_back((u64)qs[j].n);
+            if (todo[at] < qs[j].need) act.push_back(j), hM.push_back((u64)qs[j].M), hT.push_back((u64)(qs[j].n - stash));
         c.J = act.size();
         to_dev(c.qM, hM.data(), 8 * c.J);
-        to_dev(c.qN, hN.data(), 8 * c.J);
+        to_dev(c.qT, hT.data(), 8 * c.J);
         {
             int qmax = 0;
-            for (u64 x : hN) qmax = std::max(qmax, (int)x);
+            for (u64 x : hT) qmax = std::max(qmax, (int)x);
 #ifdef __CUDACC__
             k_query<<<dim3((unsigned)qmax, (unsigned)B), 128>>>(c, qmax);
 #else
@@ -882,21 +923,28 @@ int main(int argc, char** argv) {
                 const Mod m = hmod[b];
                 const u64 *f = &hfact[b * F1], *fi = &hifact[b * F1], *o = &hq[(b * c.J + jj) * NA];
                 const u64 Q = mmul(mmul(f[q.M], fi[d], m), fi[q.M - d], m);
-                u64 total = 0;  // Horner in Q: sum_q C(n,q) Q^(n-q) out[q] / (M-q)!
-                for (int k = 1; k <= q.n; ++k) {
-                    const u64 bin = mmul(mmul(f[q.n], fi[k], m), fi[q.n - k], m);
+                const int t = q.n - stash;
+                u64 total = 0;  // Horner in Q: sum_k C(t,k) Q^(t-k) out[k] / (M-k)!
+                for (int k = 1; k <= t; ++k) {
+                    const u64 bin = mmul(mmul(f[t], fi[k], m), fi[t - k], m);
                     total = madd(mmul(total, Q, m), mmul(mmul(bin, fi[q.M - k], m), o[k - 1], m), m);
                 }
                 total = mmul(total, f[q.M], m);
+                if (stash) {
+                    const u64 choose = mmul(mmul(f[q.n], fi[stash], m), fi[t], m);
+                    total = mmul(total, choose, m);
+                }
                 char line[160];
-                std::snprintf(line, sizeof line, "%ld %llu %d %d %llu\n", i, (unsigned long long)m.p, q.n, q.M,
+                std::snprintf(line, sizeof line, "%ld %llu %d %d %llu", i, (unsigned long long)m.p, q.n, q.M,
                               (unsigned long long)from_mont(total, m));
                 lines[b] += line;
+                if (stash) lines[b] += " " + std::to_string(stash);
+                lines[b] += '\n';
             }
         }
         for (size_t b = 0; b < nb; ++b) std::fputs(lines[b].c_str(), out);
         std::fflush(out);
-        std::fprintf(stderr, "primes %ld..%ld (n<=%d): build done at %.1f s, queries at %.1f s\n", todo[at], todo[at + nb - 1],
+        std::fprintf(stderr, "primes %ld..%ld (n-s<=%d): build done at %.1f s, queries at %.1f s\n", todo[at], todo[at + nb - 1],
                      nm, t_build, secs());
     }
     if (out != stdout) std::fclose(out);

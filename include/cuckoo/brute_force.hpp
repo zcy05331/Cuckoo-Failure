@@ -67,7 +67,8 @@ inline std::vector<Choice> separate_table_choices(const std::vector<int>& m) {
     return out;
 }
 
-// Does the candidate graph have a matching that covers every item? (Kuhn)
+// Kuhn's algorithm maintains a maximum matching of each prefix. Every failed
+// augmentation leaves one more item to be stored in the stash.
 struct Matcher {
     int M = 0;
     std::vector<int> owner;
@@ -88,13 +89,13 @@ struct Matcher {
         }
         return false;
     }
-    bool full_matching(const std::vector<uint64_t>& it) {
+    bool full_matching(const std::vector<uint64_t>& it, int stash = 0) {
         items = &it;
         owner.assign(M, -1);
         seen.assign(M, 0);
         for (size_t i = 0; i < it.size(); ++i) {
             std::fill(seen.begin(), seen.end(), 0);
-            if (!augment(static_cast<int>(i))) return false;
+            if (!augment(static_cast<int>(i)) && --stash < 0) return false;
         }
         return true;
     }
@@ -107,7 +108,9 @@ struct BruteResult {
 
 // Counts the failing outcomes by enumerating multisets of choices (items are
 // exchangeable) with multinomial weights.
-inline BruteResult brute_force_count(int n, int M, const std::vector<Choice>& choices) {
+inline BruteResult brute_force_count(int n, int M, const std::vector<Choice>& choices, int stash = 0) {
+    if (stash < 0 || stash >= n || n - stash >= M)
+        throw std::invalid_argument("brute force: need 0 <= s < n < M + s");
     unsigned long long Q = 0;
     for (const Choice& c : choices) Q += c.weight;
     unsigned long long total = 1;
@@ -123,7 +126,7 @@ inline BruteResult brute_force_count(int n, int M, const std::vector<Choice>& ch
     const int C = static_cast<int>(choices.size());
     std::function<void(int, int)> rec = [&](int pos, int start) {
         if (pos == n) {
-            if (matcher.full_matching(items)) return;
+            if (matcher.full_matching(items, stash)) return;
             unsigned long long w = fact[n];
             for (int i = 0; i < n;) {
                 int j = i;

@@ -200,15 +200,15 @@ static inline void launch(const Stage1Pre& f, size_t n) {
 }
 static inline void launch(const Stage1Post& f, size_t n) {
     const Ctx& c = f.c;
-    const size_t v = (size_t)f.v, nmax = (size_t)c.nmax;
+    const size_t v = (size_t)f.v, tmax = (size_t)c.tmax;
     for (size_t b = 0; b < (n >> c.lg); ++b) {
         const Mod m = c.mod[b];
         const VMod vm(m);
         const u64 *fa = c.fact + b * c.F1, *fi = c.ifact + b * c.F1, *a = c.buf + b * c.L;
         u64* col = c.SS + b * TILE * c.NS + (v - c.v0) * c.NS;  // S[vp][v] at col[vp]
         size_t vp = v;
-        for (; vp + 8 <= nmax; vp += 8) vstore(col + vp, vmul(vmul(vload(fa + vp), vload(fi + vp - v), vm), vload(a + vp), vm));
-        for (; vp < nmax; ++vp) col[vp] = mmul(mmul(fa[vp], fi[vp - v], m), a[vp], m);
+        for (; vp + 8 <= tmax; vp += 8) vstore(col + vp, vmul(vmul(vload(fa + vp), vload(fi + vp - v), vm), vload(a + vp), vm));
+        for (; vp < tmax; ++vp) col[vp] = mmul(mmul(fa[vp], fi[vp - v], m), a[vp], m);
     }
 }
 // The host build does not need the two-level power tables: Stage2Pre/Post run power chains.
@@ -243,7 +243,7 @@ static inline void launch(const Stage2Pre& f, size_t n) {
 }
 static inline void launch(const Stage2Post& f, size_t n) {
     const Ctx& c = f.c;
-    const size_t v = (size_t)f.v, cnt = (size_t)c.nmax - v;
+    const size_t v = (size_t)f.v, cnt = (size_t)c.tmax - v;
     if (g_pw.size() < c.L + 16) g_pw.resize(c.L + 16);
     for (size_t b = 0; b < (n >> c.lg); ++b) {
         const Mod m = c.mod[b];
@@ -253,16 +253,18 @@ static inline void launch(const Stage2Post& f, size_t n) {
         const u64 g = mmul(mmul(fa[v], fi[c.d], m), fi[v - c.d], m);
         u64* pw = g_pw.data();  // pw[k] = g^(v+1+k), p = v + 1 + k
         pow_chain(pw, g, v + 1, cnt, m);
-        const V8 fiv = _mm512_set1_epi64((long long)fi[v]);
+        const u64* R = c.term_row + b * c.term_stride;
+        const u64 A = c.term_col[b * c.term_stride + v];
+        const V8 av = _mm512_set1_epi64((long long)A);
         size_t k = 0;
-        for (; k + 8 <= cnt && v + 1 + k + 8 <= c.L; k += 8) {  // p + 7 < L; c[nmax] = a[0] when L = nmax
+        for (; k + 8 <= cnt && v + 1 + k + 8 <= c.L; k += 8) {  // p + 7 < L; c[tmax] = a[0] when L = tmax
             const size_t p = v + 1 + k;
-            V8 t = vsub(vmul(vload(fa + p - 1), fiv, vm), vmul(vload(fa + p), vload(a + p), vm), vm);
+            V8 t = vsub(vmul(vload(R + p - 1), av, vm), vmul(vload(fa + p), vload(a + p), vm), vm);
             vstore(col + p, vmul(vmul(t, vload(fi + k), vm), vload(pw + k), vm));  // 1 / (p-v-1)! = fi[k]
         }
         for (; k < cnt; ++k) {
             const size_t p = v + 1 + k;
-            u64 t = msub(mmul(fa[p - 1], fi[v], m), mmul(fa[p], a[p & (c.L - 1)], m), m);
+            u64 t = msub(mmul(R[p - 1], A, m), mmul(fa[p], a[p & (c.L - 1)], m), m);
             col[p] = mmul(mmul(t, fi[k], m), pw[k], m);
         }
     }
@@ -274,7 +276,7 @@ static inline void launch(const QueryAll& f, size_t n) {
     const Ctx& c = f.c;
     const size_t B = n / (c.NA * c.J);
     size_t qmax = 0;
-    for (size_t j = 0; j < c.J; ++j) qmax = std::max<size_t>(qmax, c.qN[j]);
+    for (size_t j = 0; j < c.J; ++j) qmax = std::max<size_t>(qmax, c.qT[j]);
     if (g_u.size() < c.NA + 8) g_u.resize(c.NA + 8);
     u64* U = g_u.data();
     for (size_t b = 0; b < B; ++b) {
@@ -287,7 +289,7 @@ static inline void launch(const QueryAll& f, size_t n) {
             for (; w + 8 <= q; w += 8) vstore(U + w, vmul(vmul(vload(row + w), vload(fi + w), vm), vrev(vload(fi + q - 8 - w)), vm));
             for (; w < q; ++w) U[w] = mmul(mmul(row[w], fi[w], m), fi[q - 1 - w], m);
             for (size_t j = 0; j < c.J; ++j) {
-                if (q > c.qN[j]) continue;
+                if (q > c.qT[j]) continue;
                 const size_t M = c.qM[j];
                 V8 acc = _mm512_setzero_si512();
                 for (w = 0; w + 8 <= q; w += 8) acc = vadd(acc, vmul(vload(U + w), vrev(vload(inv + M - w - 7)), vm), vm);

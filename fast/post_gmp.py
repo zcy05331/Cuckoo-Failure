@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Exact N_bad by CRT from residue files, exact threshold tests, exact quotient (GMP).
 
-usage: post_gmp.py D out_file... [--pbits 49] [--dump DIR] > table.tsv
+usage: post_gmp.py D out_file... [--stash S] [--pbits 49] [--dump DIR] > table.tsv
 
+--stash: require stash size S (otherwise infer it from the residue files).
 --pbits: every prime in the files is above 2^pbits (49 for cuckoo_fast, 61 with -DFP_RB=64).
 --dump DIR: also save each N_bad in decimal.
 
@@ -22,6 +23,14 @@ from gmpy2 import mpfr, mpz
 gmpy2.get_context().precision = 320
 args = sys.argv[1:]
 dump = None
+stash = None
+for flag in ("--stash", "-s"):
+    if flag in args:
+        k = args.index(flag)
+        stash = int(args[k + 1])
+        if stash < 0:
+            sys.exit("--stash must be nonnegative")
+        del args[k : k + 2]
 pbits = 31  # every prime is above 2^pbits (31 for sweep, 49 or 61 for cuckoo_fast)
 if "--pbits" in args:
     k = args.index("--pbits")
@@ -36,10 +45,22 @@ d = int(args[0])
 res = defaultdict(dict)  # (n, M) -> {prime index: (p, r)}
 for fn in args[1:]:
     with open(fn) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             t = line.split()
-            if len(t) == 5:
-                res[(int(t[2]), int(t[3]))][int(t[0])] = (int(t[1]), int(t[4]))
+            if not t:
+                continue
+            if len(t) not in (5, 6):
+                sys.exit(f"{fn}:{lineno}: invalid residue line")
+            i, p, n, M, r = map(int, t[:5])
+            s = int(t[5]) if len(t) == 6 else 0
+            if stash is None:
+                stash = s
+            if s != stash:
+                sys.exit(f"{fn}:{lineno}: expected stash size {stash}, got {s}")
+            if not (0 <= s < n < M + s and 1 <= d <= M):
+                sys.exit(f"{fn}:{lineno}: invalid query")
+            if res[n, M].setdefault(i, (p, r)) != (p, r):
+                sys.exit(f"{fn}:{lineno}: conflicting residues")
 
 
 def need(n, M):
@@ -74,7 +95,7 @@ def sci(N, D, digits=40):
         e += 1 if len(t) > digits else -1
 
 
-print("n\tM\tratio\tlog2_pfail\tle_2^-40\tle_2^-64\tle_2^-128\tp_fail\tprimes")
+print("n\tM\tratio\tlog2_pfail\tle_2^-40\tle_2^-64\tle_2^-128\tp_fail\tprimes" + ("\ts" if stash else ""))
 for (n, M) in sorted(res):
     got = res[(n, M)]
     k = need(n, M)
@@ -86,8 +107,9 @@ for (n, M) in sorted(res):
     assert m > 4 * Qn and x <= Qn, (n, M)
     lg = gmpy2.log2(mpfr(x)) - gmpy2.log2(mpfr(Qn)) if x else mpfr("-inf")
     tests = "\t".join("yes" if (x << lam) <= Qn else "no" for lam in (40, 64, 128))
-    print(f"{n}\t{M}\t{M / n:.6f}\t{lg:.15f}\t{tests}\t{sci(x, Qn)}\t{k}")
+    print(f"{n}\t{M}\t{M / n:.6f}\t{lg:.15f}\t{tests}\t{sci(x, Qn)}\t{k}" + (f"\t{stash}" if stash else ""))
     sys.stdout.flush()
     if dump:
-        with open(f"{dump}/N_{n}_{M}.txt", "w") as f:
+        suffix = f"_s{stash}" if stash else ""
+        with open(f"{dump}/N_{n}_{M}{suffix}.txt", "w") as f:
             f.write("N_bad=" + x.digits(10) + f"\nQ^n=C({M},{d})^{n}\n")

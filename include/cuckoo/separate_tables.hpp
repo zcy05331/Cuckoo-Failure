@@ -1,27 +1,31 @@
-// Separate-table d-choice cuckoo hashing: exact failure counts (paper, Section 4).
+// Separate-table d-choice cuckoo hashing: exact failure counts (paper, Sections 4 and 5).
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
 #include "modint.hpp"
-#include "single_table.hpp"  // phi
+#include "single_table.hpp"  // phi and the scaled terminal coefficient
 
 namespace cuckoo {
 
-inline void check_separate_args(int n, const std::vector<int>& m) {
+inline int check_separate_args(int n, const std::vector<int>& m, int stash = 0) {
     if (m.empty()) throw std::invalid_argument("separate tables: need d >= 1 tables");
     long long M = 0;
     for (int x : m) {
         if (x < 1) throw std::invalid_argument("separate tables: lengths must be positive");
         M += x;
     }
-    if (n < 1 || M <= n) throw std::invalid_argument("separate tables: need 1 <= n < M");
+    if (stash < 0 || stash >= n || n - stash >= M)
+        throw std::invalid_argument("separate tables: need 0 <= s < n < M + s");
+    if (M > std::numeric_limits<int>::max()) throw std::invalid_argument("separate tables: too many slots");
+    return static_cast<int>(M);
 }
 
 // ---------------------------------------------------------------------------
@@ -31,13 +35,11 @@ inline void check_separate_args(int n, const std::vector<int>& m) {
 // the retained states (z <= l < M, |b| > l, b_j < m_j for all j) are stored:
 // O(n^{d+1}) states, each scanning all earlier states: O(n^{2d+2}) operations.
 // ---------------------------------------------------------------------------
-inline Mint separate_forward(int n, const std::vector<int>& m) {
-    check_separate_args(n, m);
+inline Mint separate_forward(int n, const std::vector<int>& m, int stash = 0) {
+    const int M = check_separate_args(n, m, stash);
     const int d = static_cast<int>(m.size());
-    int M = 0;
-    for (int x : m) M += x;
-    const int z = M - n;
-    Factorials fac(M);
+    const int z = M - (n - stash);
+    Factorials fac(std::max(M, n));
 
     struct State {
         int l;
@@ -106,9 +108,9 @@ inline Mint separate_forward(int n, const std::vector<int>& m) {
         F[i] = s;
     }
     Mint total;
-    for (size_t i = 0; i < N; ++i)
+    for (size_t i = 1; i < N; ++i)
         if (!F[i].is_zero())
-            total += F[i] * fac.binom(M - st[i].l - 1, M - st[i].bsum) * hp[i][n - nu(st[i].l)];
+            total += F[i] * fac.binom(M - st[i].l - 1 + stash, M - st[i].bsum + stash) * hp[i][n - nu(st[i].l)];
     return total;
 }
 
@@ -123,6 +125,10 @@ struct Simplex {
 
     Simplex() = default;
     Simplex(int d_, int smax_) : d(d_), smax(std::max(smax_, 0)) {
+        if (smax < d) {  // no positive vector fits when nmax - stash <= d
+            cnt.assign(smax + 1, 0);
+            return;
+        }
         if (std::pow(static_cast<double>(smax + 2), d) > 1.8e19) throw std::invalid_argument("simplex too large");
         std::vector<int> cur(d);
         for (int s = d; s <= smax; ++s) gen(cur, 0, s, s);
@@ -168,7 +174,7 @@ private:
 
 // ---------------------------------------------------------------------------
 // Algorithm 5 (Section 4.3, "faster evaluation"): the suffix table for
-// separate tables. In the coordinates p = M - l and v = m - b (available slots
+// separate tables without a stash. In the coordinates p = M - l and v = m - b (available slots
 // per table), with g(v) = prod_t v_t,
 //   V[p][v] = C(p-1, |v|) g(v)^p - sum_{q<=|v|} C(p-q-1, p-|v|-1) C(p, q) g(v)^{p-q} S[v][q],
 //   S[v][q] = sum_{w<=v, |w|<q} C(|v|-|w|-1, |v|-q) prod_t C(v_t, w_t) V[q][w],
@@ -182,52 +188,55 @@ private:
 // in total for the table. The table depends only on n and d; nbad() then
 // evaluates one table-length vector m in O(n^{d+1}):
 //   N_bad = sum_{q,w} C(M-|w|-1, M-q) prod_t C(m_t, w_t) C(n, q) Q^{n-q} V[q][w].
+// For a stash of size s, row p represents p+s remaining items. Divide the row
+// by C(p+s,s) as in single_table.hpp and set t = n-s. Only the terminal term
+// and the initial block change. The table now has C(t,d+1) entries.
 // ---------------------------------------------------------------------------
 struct SeparateSuffix {
     int d = 0, nmax = 0;
-    Simplex sx;                        // vectors v >= 1 with |v| <= nmax - 1
-    std::vector<std::vector<Mint>> V;  // V[p] has sx.cnt[p-1] entries, p = 1..nmax
+    Simplex sx;                        // vectors v >= 1 with |v| < nmax - stash
+    std::vector<std::vector<Mint>> V;  // V[p] has sx.cnt[p-1] entries, p = 1..nmax - stash
+    int stash = 0;
 
-    // Failing outcomes for n items (n <= nmax) and table lengths m, O(n^{d+1}).
+    // Failing outcomes for n items (n <= nmax) and table lengths m, O(t^{d+1}) after factorials.
     Mint nbad(int n, const std::vector<int>& m) const {
-        check_separate_args(n, m);
+        const int M = check_separate_args(n, m, stash);
         if (static_cast<int>(m.size()) != d) throw std::invalid_argument("wrong number of tables");
         if (n > nmax) throw std::invalid_argument("n exceeds the suffix table");
-        int M = 0;
-        for (int x : m) M += x;
-        Factorials fac(M);
+        const int t = n - stash;
+        Factorials fac(std::max(M, n));
         Mint Q = Mint::one();
         for (int x : m) Q *= Mint(x);
-        std::vector<Mint> Qpow(n + 1);
-        Qpow[0] = Mint::one();
-        for (int i = 1; i <= n; ++i) Qpow[i] = Qpow[i - 1] * Q;
         Mint total;
-        for (int q = 1; q <= n; ++q) {
+        for (int q = 1; q <= t; ++q) {
             Mint inner;
             for (int i = 0; i < sx.cnt[q - 1]; ++i) {
                 if (V[q][i].is_zero()) continue;
                 Mint w = fac.binom(M - sx.sum[i] - 1, M - q);
                 const int* v = sx.vec(i);
-                for (int t = 0; t < d && !w.is_zero(); ++t) w *= fac.binom(m[t], v[t]);
+                for (int j = 0; j < d && !w.is_zero(); ++j) w *= fac.binom(m[j], v[j]);
                 inner += w * V[q][i];
             }
-            total += fac.binom(n, q) * Qpow[n - q] * inner;
+            total = total * Q + fac.binom(t, q) * inner;
         }
-        return total;
+        return fac.binom(n, stash) * total;
     }
 };
 
-inline SeparateSuffix build_separate_suffix(int nmax, int d) {
-    if (d < 1 || nmax < 1) throw std::invalid_argument("suffix table: need d >= 1 and nmax >= 1");
+inline SeparateSuffix build_separate_suffix(int nmax, int d, int stash = 0) {
+    if (d < 1 || stash < 0 || stash >= nmax)
+        throw std::invalid_argument("suffix table: need d >= 1 and 0 <= s < nmax");
     SeparateSuffix T;
     T.d = d;
     T.nmax = nmax;
-    T.sx = Simplex(d, nmax - 1);
+    T.stash = stash;
+    const int tmax = nmax - stash;
+    T.sx = Simplex(d, tmax - 1);
     const Simplex& sx = T.sx;
     const int N = sx.size();
     Factorials fac(nmax);
-    std::vector<Mint> inv(nmax + 1);
-    for (int s = 1; s <= nmax; ++s) inv[s] = Mint(s).inv();
+    std::vector<Mint> inv(tmax + 1);
+    for (int s = 1; s <= tmax; ++s) inv[s] = Mint(s).inv();
     std::vector<Mint> g(N), vfact(N), vfact_inv(N);
     for (int i = 0; i < N; ++i) {
         const int* v = sx.vec(i);
@@ -239,14 +248,15 @@ inline SeparateSuffix build_separate_suffix(int nmax, int d) {
         }
         vfact_inv[i] = vfact[i].inv();
     }
-    T.V.assign(nmax + 1, {});
-    for (int p = 1; p <= nmax; ++p) {
+    T.V.assign(tmax + 1, {});
+    for (int p = 1; p <= tmax; ++p) {
         T.V[p].assign(sx.cnt[p - 1], Mint());
-        for (int i = 0; i < sx.cnt[p - 1]; ++i) T.V[p][i] = fac.binom(p - 1, sx.sum[i]) * g[i].pow(p);
+        for (int i = 0; i < sx.cnt[p - 1]; ++i)
+            T.V[p][i] = detail::terminal_coefficient(fac, p, sx.sum[i], stash) * g[i].pow(p + stash);
     }
 
     std::vector<Mint> X(N), R(N);
-    for (int q = 1; q < nmax; ++q) {
+    for (int q = 1; q < tmax; ++q) {
         // Row q is final: every S[w][q'] with q' < q has been pushed into it.
         const int nq = sx.cnt[q - 1];  // support of X_q: |w| <= q - 1
         bool any = false;
@@ -255,11 +265,11 @@ inline SeparateSuffix build_separate_suffix(int nmax, int d) {
             any = any || !X[i].is_zero();
         }
         if (!any) continue;
-        // Horner: R_s = X_q / s + sigma R_{s+1}, needed for max(d, q-s) <= |v| <= nmax-1-s.
+        // Horner: R_s = X_q / s + sigma R_{s+1}, needed for max(d, q-s) <= |v| <= tmax-1-s.
         // Updating in place in decreasing index order reads only old entries.
         std::fill(R.begin(), R.end(), Mint());
-        for (int s = nmax - 1 - d; s >= 1; --s) {
-            const int lo = std::max(d, q - s), hi = nmax - 1 - s;
+        for (int s = tmax - 1 - d; s >= 1; --s) {
+            const int lo = std::max(d, q - s), hi = tmax - 1 - s;
             if (lo > hi) continue;
             const int ibeg = sx.cnt[lo - 1], iend = sx.cnt[hi];
             for (int i = iend - 1; i >= ibeg; --i) {
@@ -281,7 +291,7 @@ inline SeparateSuffix build_separate_suffix(int nmax, int d) {
             const int sv = sx.sum[i];
             const Mint S = acc * vfact[i] * fac.inv_fact[sv - q];
             Mint gp = g[i].pow(sv + 1 - q);  // g(v)^{p-q}
-            for (int p = sv + 1; p <= nmax; ++p) {
+            for (int p = sv + 1; p <= tmax; ++p) {
                 T.V[p][i] -= fac.binom(p - q - 1, p - sv - 1) * fac.binom(p, q) * gp * S;
                 gp *= g[i];
             }

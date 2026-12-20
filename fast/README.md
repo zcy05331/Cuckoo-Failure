@@ -1,8 +1,8 @@
 # fast/ — 64-bit batch engine (CUDA, host, AVX-512 IFMA)
 
-`cuckoo_fast.cu` runs the one-table suffix-table algorithm (paper Section 3.3, uniform
-d-subset model) with 64-bit residues. The same source builds three ways and all three print
-identical residues for the same primes:
+`cuckoo_fast.cu` implements the one-table algorithm for distinct choices with an
+optional stash (Sections 3.3 and 5). All three builds use 64-bit residues and
+produce identical output for the same primes.
 
 | build | command | notes |
 |---|---|---|
@@ -11,31 +11,49 @@ identical residues for the same primes:
 | host + IFMA | `make fast-ifma` | hot loops in AVX-512 IFMA, 8 residues per instruction |
 
 ```
-cuckoo_fast D QUERIES FIRST COUNT [--batch B] [--out FILE]
+cuckoo_fast D QUERIES FIRST COUNT [-s S] [--batch B] [--out FILE]
 ```
 
-- `QUERIES` has one `n M` pair per line. Output lines are `i p n M residue`, where `i` is the
-  index of the prime in a fixed list (largest first): primes below 2^50 with 2^20 | p - 1.
+- `QUERIES` has one `n M` pair per line. `-s S` or `--stash S` sets the stash
+  size for the whole batch. Use `0 <= s < n < M + s` and `1 <= D <= M`.
+  Output lines are `i p n M residue` when `s = 0` (the default) and
+  `i p n M residue s` otherwise. The prime index `i` follows a fixed list,
+  largest first, of primes below 2^50 with 2^20 | p - 1.
 - A query is evaluated for prime `i` only if `i < need(n, M)`, the number of primes whose
   product exceeds Q^n. Reconstruct with `fast/post_gmp.py D out... --pbits 49` (needs gmpy2).
-- One table per prime answers every query with n up to the largest n, at any M: list all the
-  (n, M) you want before a run, they cost little next to the table.
+- One suffix table per prime answers all queries with the same `d` and `s`.
+  List all the `(n, M)` pairs in one file to share the precomputation.
 - `--out FILE` appends and skips primes already complete in the file, so a job cut off by a
   time limit, or a second GPU given the same range, continues where the first stopped. Disjoint
-  `FIRST COUNT` ranges are independent: this is how several GPUs or nodes share one run.
-- `-DFP_RB=64` switches to Montgomery R = 2^64 and 62-bit primes (about 20% fewer primes;
-  scalar and CUDA only, use `--pbits 61`).
+  `FIRST COUNT` ranges can run independently on several GPUs or nodes.
+- `-DFP_RB=64` switches the scalar and CUDA builds to Montgomery R = 2^64 and
+  62-bit primes (about 20% fewer primes). Use `--pbits 61` for these builds.
 
-Memory is 8 n^2 bytes per prime (V and S as packed triangles): 2 GB at n = 16384, 8.6 GB at
-n = 32768, 34 GB at n = 65536. `--batch` sets how many primes are processed together; the CUDA
-build defaults to what fits in free device memory.
+This example evaluates two table lengths for 256 items and a stash of size 12.
+
+```sh
+printf '256 307\n256 308\n' > queries.txt
+./bin/cuckoo_fast_cpu 3 queries.txt 0 128 --stash 12 --out stash12.txt
+python3 fast/post_gmp.py 3 stash12.txt --pbits 49 --stash 12
+```
+
+Use a separate output file for each choice of `D`, `s`, query list and prime width.
+Both resume and postprocessing reject mismatched stash sizes. `post_gmp.py` infers `s`
+from the residues unless specified. For `s > 0` it appends an `s` column and uses
+`N_<n>_<M>_s<s>.txt` for `--dump`. Prime counts and reconstruction still use
+`C(M,D)^n`.
+
+Let `tmax` be the largest `n - s` in the batch, with `tmax < 2^20`. The two
+packed triangles use `8 tmax^2` bytes per prime, about 2.1 GB at 16,384,
+8.6 GB at 32,768 and 34 GB at 65,536. `--batch` sets how many primes are
+processed together. The CUDA build defaults to what fits in free device memory.
 
 ## How the work is organized
 
-- **Transform length** `next_pow2(nmax)`: the kernel 1/t is only needed for t <= nmax - 1, and
-  with L >= nmax no entry that is read picks up a wrapped term (c[nmax] lands at index 0 when
-  L = nmax). The argument is in the comment on `transform_length`. When nmax is a power of two
-  this halves the transforms compared with `next_pow2(nmax + 1)`.
+- **Transform length** is `L = max(16, next_pow2(tmax))`. The convolutions
+  use the kernel `1/k` only for `1 <= k < tmax`. No entry that is read picks
+  up an unwanted wrapped term. When `L = tmax`, the last coefficient lands
+  at index zero. See the comment on `transform_length`.
 - **Tiles of columns**: step v writes column v of S and of V, which are stored by rows. The
   columns of eight consecutive steps are kept column-major in `SS` / `VS` and moved into the
   rows by `FlushTile`, so the writes into the 34 GB tables fill whole cache lines.
@@ -48,8 +66,11 @@ build defaults to what fits in free device memory.
   U[w] = V[q][w] / (w! (q-w-1)!), which does not depend on (n, M). Each row of V is read once
   for all queries instead of once per query.
 
-Every change only reorders independent butterflies or regroups products of residues, so the
-output is byte-identical to the previous version; this was checked as listed below.
+For a stash of size `s`, row `p` contains the suffix weights for `p+s` remaining
+items divided by `C(p+s,s)`. The same transforms apply. The terminal term uses
+the row factor `p!/(p+s)` and the column factor `s! C(v,d)^s/(v+s)!`.
+When `s = 0`, these factors reuse the factorial and inverse factorial tables.
+The final sum for each query uses `n-s` rows and restores the factor `C(n,s)`.
 
 ## What changed in the library (include/cuckoo)
 
@@ -57,10 +78,18 @@ output is byte-identical to the previous version; this was checked as listed bel
   `Mint::mod`, `val()` returns the residue, `Mint::one()` is 1.
 - `Ntt::convolve` keeps the kernel spectrum in bit-reversed order with the 1/L factor folded
   in and caches the twiddle tables, so a convolution is one forward and one inverse pass.
-- `build_one_table_suffix_ntt` uses transform length `next_pow2(nmax)` (see above) instead of
-  `next_pow2(2 nmax + 2)`. The argument is in the comment above `one_table_ntt_length`.
+- `build_one_table_suffix_ntt` uses transform length `max(2, next_pow2(tmax))`.
+  The argument is in the comment above `one_table_ntt_length`.
 
-## Checks that were run
+## Checking the batch engine
+
+`make check-fast` compares the scalar residues with the 32-bit program, including
+nonzero stashes and resumed files. After building `bin/cuckoo_fail` and the desired
+backend, `python3 fast/check.py bin/cuckoo_fast_gpu --post` also checks the GMP
+reconstruction. Substitute `bin/cuckoo_fast_ifma` for the IFMA build. Pass
+`--pbits 61` when checking a 62-bit build.
+
+## Earlier checks without a stash
 
 All against outputs of the previous version, byte for byte:
 

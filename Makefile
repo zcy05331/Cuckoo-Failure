@@ -21,7 +21,7 @@ check: bin/check$(EXE)
 clean:
 	rm -rf bin
 
-.PHONY: all check clean
+.PHONY: all check clean fast fast-ifma fast-gpu check-fast
 
 # ---- fast/: 64-bit batch engine (same source for CUDA, plain host and AVX-512 IFMA host) ----
 FASTFLAGS ?= -O3 -std=c++17 -Wall -Wextra
@@ -34,3 +34,6 @@ bin/cuckoo_fast_ifma$(EXE): fast/cuckoo_fast.cu fast/ifma.inc | bin
 fast-gpu: bin/cuckoo_fast_gpu$(EXE)
 bin/cuckoo_fast_gpu$(EXE): fast/cuckoo_fast.cu | bin
 	nvcc -O3 -std=c++17 fast/cuckoo_fast.cu -o $@
+
+check-fast: bin/cuckoo_fail$(EXE) bin/cuckoo_fast_cpu$(EXE)
+	python3 fast/check.py bin/cuckoo_fast_cpu$(EXE)

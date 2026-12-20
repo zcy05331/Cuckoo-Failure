@@ -1,60 +1,81 @@
 # Cuckoo-Failure
 
-C++ implementation of the algorithms of *Exact Failure Probabilities for
-d-Choice Cuckoo Hashing*: dynamic programs for the exact probability
-`p_fail = N_bad / Q^n` that `n` items with `d` candidate slots each admit no
-valid placement into `M` slots. This is the implementation referenced by the
-paper, including the accelerated `O(n^2 log n)` and `O(n^{d+2})` versions.
+This C++ implementation of *Exact Failure Probabilities for d-Choice Cuckoo
+Hashing* computes the exact probability `p_fail = N_bad / Q^n` that `n` items
+admit no valid placement. Each item independently samples its candidates
+from `Q` equally likely outcomes.
 
-Models: one table with a uniform `d`-subset of candidate slots per item
-(`Q = C(M, d)`, Section 3), `d` separate tables of lengths `m_1, ..., m_d`
-with one uniform slot per table (`Q = m_1 ... m_d`, Section 4), and the
-variant of Section 3.4 with `d` independent draws with replacement
-(`Q = M^d`).
+| Model | Candidates per item | `Q` |
+| --- | --- | --- |
+| One table (Section 3) | A uniform subset of `d` distinct slots | `C(M,d)` |
+| One table with replacement (Section 3.4) | `d` independent uniform draws | `M^d` |
+| Separate tables (Section 4) | One uniform slot in each table | `m_1 ... m_d` |
+
+A stash of size `s` can hold any `s` items (Section 5). Failure occurs when
+fewer than `t = n - s` items can be matched to ordinary slots. The sampling
+space and denominator `Q^n` stay the same.
 
 ## Algorithms
 
-| paper | function | time |
+| paper | function | time for fixed `d` and `s` |
 | --- | --- | --- |
 | Sec. 3.2, forward recurrence `F[l, b]` | `one_table_forward` (`single_table.hpp`) | `O(n^4)` |
-| Sec. 3.3, suffix table `V[p, v]` with shared inner sums | `build_one_table_suffix_cubic` | `O(n^3)` |
-| Sec. 3.3, both stages as `1/t`-convolutions via NTT | `build_one_table_suffix_ntt` | `O(n^2 log n)` |
+| Sec. 3.3, suffix table `V[p, v]` with shared inner sums | `build_one_table_suffix_cubic` | `O(t^3)` |
+| Sec. 3.3, both stages as `1/k`-convolutions via NTT | `build_one_table_suffix_ntt` | `O(t^2 log(t+1))` |
 | Sec. 4.2, forward recurrence `F_d[l, b]` | `separate_forward` (`separate_tables.hpp`) | `O(n^{2d+2})` |
-| Sec. 4.3, suffix table over `(p, v)` | `build_separate_suffix` | `O(n^{d+2})` |
+| Sec. 4.3, suffix table over `(p, v)` | `build_separate_suffix` | `O(t^{d+2})` |
 
-The suffix tables depend only on `d` and the largest `n`; `nbad(n, M)` then
-costs `O(n^2)` and `nbad(n, m)` costs `O(n^{d+1})` per query. In the
-`O(n^{d+2})` algorithm the shared inner sums form a `d`-dimensional convolution
-whose kernel has the generating function `-log(1 - sigma)`,
-`sigma = x_1 + ... + x_d`, evaluated by Horner's rule with `O(n)`
-multiplications by `sigma`. The formulas are derived in the header comments,
-with the paper's equation numbers.
+All five functions take an optional last argument `int stash = 0`. Pass
+the maximum item count to the builder and the actual item count to `nbad`.
+Both counts include items that may use the stash. For a fixed modulus,
+sampling rule and stash size, one suffix table serves multiple queries.
 
-All arithmetic is modulo 32-bit primes. The command-line tool runs the
-algorithm modulo enough NTT-friendly primes, reconstructs `N_bad` exactly by
-Chinese remaindering and prints `p_fail`.
+```cpp
+cuckoo::Mint::set_mod(998244353u);
+auto table = cuckoo::build_one_table_suffix_ntt(256, {3, false}, 12);
+auto a = table.nbad(256, 308).val();  // N_bad modulo 998244353
+auto b = table.nbad(128, 160).val();
+```
+
+For separate tables, pass the number of tables to the builder and their
+lengths to `nbad`. For example, `cuckoo::build_separate_suffix(6, 2, 2).nbad(6, {2, 3})`
+counts failures for six items, two tables of lengths two and three, and a
+stash of size two.
+
+For a fixed `s`, row `p` represents `p+s` remaining items. Scaling each row
+by `1/C(p+s,s)` preserves the two convolutions. The initial block restores
+the factor `C(n,s)`. With factorials tabulated, `nbad(n, M)` costs `O(t^2)`
+and `nbad(n, m)` costs `O(t^{d+1})`. The implementations also tabulate
+factorials through `max(n,M)` for each query. The separate-table algorithm
+evaluates the convolution with generating function `-log(1 - sigma)`,
+`sigma = x_1 + ... + x_d`, by Horner's rule. See the header comments for
+the formulas.
+
+The command-line tool computes residues modulo 32-bit primes, reconstructs
+`N_bad` exactly by Chinese remaindering and prints `p_fail`.
 
 ## Build and check
 
 ```sh
-make          # bin/check and bin/cuckoo_fail (C++17 compiler)
-make check    # 83 checks: brute force on 65 small instances modulo two primes,
-              # cross-checks between the algorithms, the d = 1 closed form, CRT reconstruction
+make             # bin/check and bin/cuckoo_fail (C++17 compiler)
+make check       # brute force, cross-checks, closed forms, stash boundaries and CRT
+make check-fast  # compare the batch engine against exact CLI counts (Python 3)
 ```
 
-## Large n: `fast/`
+## Large batches
 
-`fast/cuckoo_fast.cu` is a batch version of the O(n^2 log n) one-table algorithm with 64-bit
-residues and 50-bit primes. The same source builds as plain host code (`make fast`), with the
-hot loops in AVX-512 IFMA (`make fast-ifma`) and for CUDA (`make fast-gpu`); all builds print
-the same residues, which `fast/post_gmp.py` combines into N_bad and p_fail. Runs can be split
-over nodes or GPUs by prime range and resumed. See `fast/README.md`.
+[`fast/`](fast/README.md) implements the one-table NTT algorithm for distinct
+choices, with a fixed stash size per batch. It supports scalar CPU
+(`make fast`), AVX-512 IFMA (`make fast-ifma`) and CUDA (`make fast-gpu`).
+All three produce the same residues for a given set of primes.
+`fast/post_gmp.py` reconstructs `N_bad` and reports `p_fail`. Runs can be
+split over nodes or GPUs by prime range and resumed.
 
 ## Usage
 
 ```
-cuckoo_fail single   -n N -M M -d D [--replacement] [--algo forward|cubic|ntt] [--exact] [--mod P]
-cuckoo_fail separate -n N -m m1,...,md       [--algo forward|suffix]     [--exact] [--mod P]
+cuckoo_fail single   -n N -M M -d D [-s S] [--replacement] [--algo forward|cubic|ntt] [--exact] [--mod P]
+cuckoo_fail separate -n N -m m1,...,md [-s S] [--algo forward|suffix] [--exact] [--mod P]
 ```
 
 ```
@@ -66,9 +87,24 @@ p_fail = 2.328850077437917e-07
 log2(p_fail) = -22.033879,  log10(p_fail) = -6.632858
 ```
 
-`--exact` also prints `N_bad` and `Q^n` in decimal; `--mod P` reports
-`N_bad mod P` from a single run. One core: one table `n=200, M=400, d=3` takes
-5 s with `ntt`; separate tables `n=40, m=(30,30,30)` take 2.3 s.
+`--exact` also prints `N_bad` and `Q^n` in decimal. `--mod P` reports
+`N_bad mod P` from a single run. On one core, one table `n=200, M=400, d=3` takes
+5 s with `ntt`. Separate tables `n=40, m=(30,30,30)` take 2.3 s.
 
-Assumptions: `d >= 1` and `1 <= n < M` as in the paper; the brute force
-handles up to 62 slots and `Q^n < 2^64`.
+Use `-s S` or `--stash S` for any of the three models. Omitting the option
+gives `s = 0`. In the first example below, three of the five items must be
+matched to ordinary slots. This fails exactly when all five choose the same
+pair, giving `N_bad = 6` out of `6^5 = 7776` outcomes.
+
+```sh
+./bin/cuckoo_fail single -n 5 -M 4 -d 2 -s 2 --exact
+./bin/cuckoo_fail single -n 256 -M 308 -d 3 --stash 12 --replacement
+./bin/cuckoo_fail separate -n 6 -m 2,3 -s 2 --algo suffix --exact
+```
+
+All models require `0 <= s < n < M + s`, where `M` excludes the stash and is the
+sum of the ordinary lengths for separate tables. Require `d >= 1`, `d <= M`
+for distinct candidates, and positive table lengths. For `--mod P`, choose
+an odd prime above `max(n,M)`. For NTT, `P - 1` must also be divisible by
+`next_pow2(n - s)`. Brute-force checks use up to 62 ordinary slots and
+require the outcome counts and factorials to fit in 64 bits.
